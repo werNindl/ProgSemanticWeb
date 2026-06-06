@@ -1,0 +1,209 @@
+import csv
+from collections import defaultdict
+from zipfile import Path
+from pathlib import Path
+from inferencerule import WestCoastRule
+
+class SimpleGraph:
+    # Triple store
+    # Each of the three indexes holds a different permutation of each triple 
+    # that is stored in the graph.
+    # p = predicate
+    # o = object
+    # s = subject
+    # index is structured using a dictionary containing dictionaries that in 
+    # turn contain sets.
+
+    def applyinference(self,rule):
+        # This method takes a rule and runs its query to get a set of bindings.
+        queries=rule.getqueries()      
+        bindings=[]
+        for query in queries:
+            bindings+=self.query(query) 
+        for b in bindings:
+            new_triples=rule.maketriples(b)       
+            for triple in new_triples:
+                self.add(triple)
+
+    def query(self, clauses):
+        # 5Jun2026-cont. w/ chapter 3 - Using Semantic Data
+        # Modified with Gemini
+        bindings = None
+        for clause in clauses:
+            # Python 3 Comprehension: Extract variable positions elegantly
+            bpos = {x: pos for pos, x in enumerate(clause) if str(x).startswith("?")}
+            
+            # Map query clause to (Sub, Pred, Obj), substituting string variables with None
+            qc = [None if str(x).startswith("?") else x for x in clause]
+            
+            # Execute lookup via structural pattern matching generator
+            rows = list(self.triples((qc[0], qc[1], qc[2])))        
+            
+            if bindings is None:
+                # First pass: Initialize bindings with matches
+                bindings = [] 
+                for row in rows:
+                    binding = {var: row[pos] for var, pos in bpos.items()}
+                    bindings.append(binding)
+            else:
+                # Subsequent passes: Filter out bindings that clash
+                newb = []
+                for binding in bindings:
+                    for row in rows:
+                        validmatch = True
+                        tempbinding = binding.copy()    
+                        for var, pos in bpos.items(): 
+                            if var in tempbinding:
+                                if tempbinding[var] != row[pos]:
+                                    validmatch = False
+                            else:
+                                tempbinding[var] = row[pos]
+                        if validmatch: 
+                            newb.append(tempbinding)
+                bindings = newb
+        
+        return bindings
+
+    def __init__(self):
+        # A dictionary that automatically creates a nested dict, 
+        # which automatically creates a set at the leaf level.
+        self._spo = defaultdict(lambda: defaultdict(set))
+        self._pos = defaultdict(lambda: defaultdict(set))
+        self._osp = defaultdict(lambda: defaultdict(set))        
+        # self._spo = {}
+        # self._pos = {}
+        # self._osp = {}
+        
+    def add(self, triple):
+        # In Python 3.x, automatic tuple unpacking (also known as sublist parameters)
+        # in function signatures was removed
+        sub, pred, obj = triple     # Explicitly unpack the tuple here
+        # Adds a triple to the graph.
+        self._addToIndex(self._spo, sub, pred, obj)
+        self._addToIndex(self._pos, pred, obj, sub)
+        self._addToIndex(self._osp, obj, sub, pred)
+
+    def _addToIndex(self, index, a, b, c):
+        # If a or b don't exist, defaultdict creates them instantly on the fly
+        index[a][b].add(c)    
+
+    def remove(self, triple):
+        sub, pred, obj = triple
+        
+        # Materialize the generator into a list first 
+        # This prevents mutating the dictionaries while actively iterating over them
+        triples_to_delete = list(self.triples((sub, pred, obj)))
+        
+        for delSub, delPred, delObj in triples_to_delete:
+            self._removeFromIndex(self._spo, delSub, delPred, delObj)
+            self._removeFromIndex(self._pos, delPred, delObj, delSub)
+            self._removeFromIndex(self._osp, delObj, delSub, delPred)
+
+    def _removeFromIndex(self, index, a, b, c):
+        # Safely remove the target value from the leaf set if it exists
+        if a in index and b in index[a]:
+            index[a][b].discard(c)  # discard() won't raise an error if c is already gone
+            # Clean up empty parent structures to prevent memory leaks
+            if not index[a][b]:
+                del index[a][b]
+            if not index[a]:
+                del index[a]
+
+    def triples(self, triple):
+        sub, pred, obj = triple
+        try:
+            match (sub, pred, obj):
+                # sub pred obj
+                case (str(), str(), str()) if obj in self._spo[sub][pred]:
+                    yield (sub, pred, obj)
+                # sub pred None
+                case (str(), str(), None):
+                    for retObj in self._spo[sub][pred]: 
+                        yield (sub, pred, retObj)
+                # sub None obj
+                case (str(), None, str()):
+                    for retPred in self._osp[obj][sub]: 
+                        yield (sub, retPred, obj)
+                # sub None None
+                case (str(), None, None):
+                    for retPred, objSet in self._spo[sub].items():
+                        for retObj in objSet: 
+                            yield (sub, retPred, retObj)
+                # None pred obj
+                case (None, str(), str()):
+                    for retSub in self._pos[pred][obj]: 
+                        yield (retSub, pred, obj)
+                # None pred None
+                case (None, str(), None):
+                    for retObj, subSet in self._pos[pred].items():
+                        for retSub in subSet: 
+                            yield (retSub, pred, retObj)
+                # None None obj
+                case (None, None, str()):
+                    for retSub, predSet in self._osp[obj].items():
+                        for retPred in predSet: 
+                            yield (retSub, retPred, obj)
+                # None None None
+                case (None, None, None):
+                    for retSub, predSet in self._spo.items():
+                        for retPred, objSet in predSet.items():
+                            for retObj in objSet: 
+                                yield (retSub, retPred, retObj)
+        except KeyError:
+            pass
+                
+    def value(self, sub=None, pred=None, obj=None):
+        # Get the first match, or default to a tuple of Nones
+        match = next(self.triples((sub, pred, obj)), (None, None, None))
+        
+        # Map the position of the missing parameter directly to the result 
+        # tuple
+        return match[0] if sub is None else (match[1] if pred is None else match[2])
+
+    def load(self, filename):
+        SCRIPT_DIR = Path(__file__).resolve().parent
+        # Safely targets the file inside your folder
+        filePath = SCRIPT_DIR / "data" / filename 
+        
+        with open(filePath, "r", encoding="utf-8", newline="") as f:
+            # encoding="utf-8": Automates the conversion so you can delete the manual 
+            #                   decoding lines.
+            # newline="": Recommended by the Python 3 csv documentation to prevent 
+            #             blank line bugs across different operating systems.
+            print(f"Loading triples from: {filePath}")  # Debug print to verify correct path
+            print(f"skip_header")  # Debug print to verify header skipping
+            reader = csv.reader(f)
+            
+            print(f"read rest of file")  # Debug print to verify file reading
+            for sub, pred, obj in reader:
+                # sub, pred, and obj are already clean Python 3 unicode strings
+                self.add((sub, pred, obj))
+                    
+    def save(self, filename):
+        # Open in text mode ('w') with explicit UTF-8 encoding
+        with open(filename, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            for sub, pred, obj in self.triples((None, None, None)):
+                # Python 3 automatically handles encoding text strings to UTF-8
+                writer.writerow([sub, pred, obj])
+
+if __name__ == "__main__":
+    g = SimpleGraph()
+    g.add(("blade_runner", "name", "Blade Runner"))
+    g.add(("blade_runner", "name", "Blade Runner"))
+    g.add(("blade_runner", "release_date", "June 25, 1982"))
+    g.add(("blade_runner", "directed_by", "Ridley Scott"))
+    
+    print(list(g.triples((None, None, None))))
+    print(list(g.triples(("blade_runner", None, None))))
+    print(list(g.triples(("blade_runner", "name", None))))
+    print(list(g.triples(("blade_runner", "name", "Blade Runner"))))
+    print(list(g.triples(("blade_runner", None, "Blade Runner"))))
+    print(list(g.triples((None, "name", "Blade Runner"))))
+    print(list(g.triples((None, None, "Blade Runner"))))
+
+    print(list(g.triples(("foo", "name", "Blade Runner"))))
+    print(list(g.triples(("blade_runner", "foo", "Blade Runner"))))
+    print(list(g.triples(("blade_runner", "name", "foo"))))
+
+
